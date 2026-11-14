@@ -339,6 +339,114 @@ impl PlatformAtlas for WgpuAtlas {
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
+
+    fn update_tile(
+        &self,
+        key: &AtlasKey,
+        region: Bounds<DevicePixels>,
+        bytes: &[u8],
+        bytes_per_row: usize,
+    ) -> bool {
+        let mut lock = self.state.lock();
+        let Some(tile) = lock.tile(key) else {
+            return false;
+        };
+        let size = tile.bounds.size;
+        let (x, y) = (region.origin.x.0, region.origin.y.0);
+        let (w, h) = (region.size.width.0, region.size.height.0);
+        if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > size.width.0 || y + h > size.height.0 {
+            return false;
+        }
+        let Some(texture) = lock.backend.storage.get(tile.texture_id) else {
+            return false;
+        };
+        let bpp = texture.bytes_per_pixel() as usize;
+        let row = w as usize * bpp;
+        if bytes_per_row < row || bytes.len() < (h as usize - 1) * bytes_per_row + row {
+            return false;
+        }
+        let format = texture.format;
+        let origin = tile.bounds.origin + region.origin;
+        let bytes = &bytes[..(h as usize - 1) * bytes_per_row + row];
+        let WgpuAtlasTextures {
+            queue,
+            storage,
+            pending_uploads,
+            ..
+        } = &mut lock.backend;
+        if let Some(upload) = pending_uploads.get_mut(&(tile.texture_id, tile.tile_id.0)) {
+            // The whole tile is still waiting to be uploaded, and there is one upload per
+            // tile: change its pixels rather than queue a second one that would replace it.
+            let tile_row = size.width.0 as usize * bpp;
+            for (r, source) in bytes.chunks(bytes_per_row).enumerate() {
+                let start = (y as usize + r) * tile_row + x as usize * bpp;
+                upload.data[start..start + row]
+                    .copy_from_slice(&swizzle_upload_data(&source[..row], format));
+            }
+        } else if let Some(texture) = storage.get(tile.texture_id) {
+            // Without a swizzle this goes straight from the caller's rows: write_texture
+            // copies them into its staging buffer now, so a frame-sized update costs one copy.
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: origin.x.0 as u32,
+                        y: origin.y.0 as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &swizzle_upload_rows(bytes, bytes_per_row, format),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row as u32),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: w as u32,
+                    height: h as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        lock.mark_updated_in_place(key);
+        true
+    }
+
+    fn is_updated_in_place(&self, key: &AtlasKey) -> bool {
+        self.state.lock().is_updated_in_place(key)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn copy_dmabuf_into_tile(&self, key: &AtlasKey, frame: &gpui::DmaBufFrame) -> bool {
+        let mut lock = self.state.lock();
+        let Some(tile) = lock.tile(key) else {
+            return false;
+        };
+        let backend = &mut lock.backend;
+        // Whatever an earlier insert or update still has queued for this texture lands first.
+        backend.flush_uploads();
+        let Some(texture) = backend.storage.get(tile.texture_id) else {
+            return false;
+        };
+        match crate::dmabuf::copy_into(
+            &backend.device,
+            &backend.queue,
+            frame,
+            &texture.texture,
+            tile.bounds,
+        ) {
+            Ok(()) => {
+                lock.mark_updated_in_place(key);
+                true
+            }
+            Err(error) => {
+                log::warn!("dmabuf import failed: {error:#}");
+                false
+            }
+        }
+    }
 }
 
 impl AtlasBackend for WgpuAtlasTextures {
@@ -654,6 +762,25 @@ impl WgpuAtlasTexture {
     }
 }
 
+/// Like [`swizzle_upload_data`], for rows `bytes_per_row` apart, which need not be a
+/// whole number of pixels.
+fn swizzle_upload_rows(
+    bytes: &[u8],
+    bytes_per_row: usize,
+    format: wgpu::TextureFormat,
+) -> Cow<'_, [u8]> {
+    if format != wgpu::TextureFormat::Rgba8Unorm {
+        return Cow::Borrowed(bytes);
+    }
+    let mut data = bytes.to_vec();
+    for row in data.chunks_mut(bytes_per_row) {
+        for pixel in row.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    Cow::Owned(data)
+}
+
 fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
     match format {
         wgpu::TextureFormat::Rgba8Unorm => {
@@ -708,6 +835,68 @@ mod tests {
                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
             Ok((Arc::new(device), Arc::new(queue)))
         })
+    }
+
+    #[test]
+    fn update_tile_writes_only_the_region() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(7),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(4),
+            height: DevicePixels(4),
+        };
+        let region = |x, y, w, h| Bounds {
+            origin: Point::new(DevicePixels(x), DevicePixels(y)),
+            size: Size::new(DevicePixels(w), DevicePixels(h)),
+        };
+        // a 4x4 frame whose bytes are their own index
+        let frame: Vec<u8> = (0..64).collect();
+        assert!(!atlas.update_tile(&key, region(0, 0, 1, 1), &frame, 16));
+
+        let tile = atlas
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, Cow::Owned(vec![0; 64]))))
+            })?
+            .expect("tile should be created");
+
+        assert!(!atlas.is_updated_in_place(&key));
+
+        // while the insert is still pending: written into its pixels, rows 1-2, columns 1-2
+        assert!(atlas.update_tile(&key, region(1, 1, 2, 2), &frame[16 + 4..], 16));
+        {
+            let lock = atlas.state.lock();
+            assert_eq!(lock.backend.pending_uploads.len(), 1);
+            let upload = lock
+                .backend
+                .pending_uploads
+                .values()
+                .next()
+                .expect("an upload");
+            assert_eq!(upload.bounds, tile.bounds);
+            let mut expected = vec![0; 64];
+            expected[20..28].copy_from_slice(&frame[20..28]);
+            expected[36..44].copy_from_slice(&frame[36..44]);
+            assert_eq!(upload.data, expected);
+        }
+        assert!(atlas.is_updated_in_place(&key));
+        atlas.before_frame();
+
+        // nothing pending: written to the texture straight away, nothing queued
+        assert!(atlas.update_tile(&key, region(1, 1, 2, 2), &frame[16 + 4..], 16));
+        assert!(atlas.state.lock().backend.pending_uploads.is_empty());
+
+        // past the tile, or too few bytes for the rows asked
+        assert!(!atlas.update_tile(&key, region(3, 3, 2, 2), &frame, 16));
+        assert!(!atlas.update_tile(&key, region(0, 0, 4, 4), &frame[..40], 16));
+        atlas.before_frame();
+
+        atlas.remove(&key);
+        assert!(!atlas.is_updated_in_place(&key));
+        Ok(())
     }
 
     #[test]

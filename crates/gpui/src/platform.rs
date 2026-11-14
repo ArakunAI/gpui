@@ -94,7 +94,7 @@ use anyhow::Result;
 use anyhow::bail;
 use futures::channel::oneshot;
 use gpui_scheduler::{Instant, Runnable, RunnableMeta};
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
@@ -2154,6 +2154,35 @@ pub trait PlatformAtlas {
 
     fn remove(&self, key: &AtlasKey);
 
+    /// Overwrites `region` (in the tile's own pixel space) of the tile cached under `key`
+    /// with tightly packed rows read `bytes_per_row` apart, in the bytes the key was
+    /// inserted with (BGRA for images). For content that changes in place, such as an
+    /// embedded browser's frames, without a new tile per frame. Returns false when `key`
+    /// holds no tile or the backend cannot update one.
+    fn update_tile(
+        &self,
+        _key: &AtlasKey,
+        _region: Bounds<DevicePixels>,
+        _bytes: &[u8],
+        _bytes_per_row: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Copies a frame the GPU already holds, shared as a Linux DMA-BUF, into the tile
+    /// cached under `key`, on the GPU. The copy has finished when this returns, so the
+    /// producer may reuse the buffer. Returns false when the backend cannot import it.
+    fn copy_dmabuf_into_tile(&self, _key: &AtlasKey, _frame: &DmaBufFrame) -> bool {
+        false
+    }
+
+    /// Whether the tile under `key` was written by [`Self::update_tile`] or
+    /// [`Self::copy_dmabuf_into_tile`], so inserting the image again would bring back
+    /// its original pixels.
+    fn is_updated_in_place(&self, _key: &AtlasKey) -> bool {
+        false
+    }
+
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
@@ -2166,6 +2195,32 @@ pub trait PlatformAtlas {
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
     }
+}
+
+/// A frame shared by another process as a Linux DMA-BUF (one plane per entry).
+#[derive(Debug, Clone)]
+pub struct DmaBufFrame {
+    /// Width of the buffer in pixels (its coded size, which may pad past what is shown).
+    pub width: u32,
+    /// Height of the buffer in pixels.
+    pub height: u32,
+    /// DRM fourcc (`AR24`, `XR24`, `AB24`, `XB24`).
+    pub fourcc: u32,
+    /// DRM format modifier; `0` is linear.
+    pub modifier: u64,
+    /// The buffer's planes; RGBA formats have one.
+    pub planes: Vec<DmaBufPlane>,
+}
+
+/// One plane of a [`DmaBufFrame`]. The fd stays owned by the producer.
+#[derive(Debug, Clone, Copy)]
+pub struct DmaBufPlane {
+    /// The DMA-BUF file descriptor, borrowed for the call.
+    pub fd: i32,
+    /// Byte offset of the plane in the buffer.
+    pub offset: u64,
+    /// Bytes between the starts of two rows.
+    pub stride: u32,
 }
 
 #[doc(hidden)]
@@ -2200,6 +2255,7 @@ impl AtlasInvalidationFlag {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
+    updated_in_place: FxHashSet<AtlasKey>,
     glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
 }
@@ -2208,6 +2264,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            updated_in_place: FxHashSet::default(),
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             backend,
         }
@@ -2221,8 +2278,23 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
+    pub fn tile(&self, key: &AtlasKey) -> Option<AtlasTile> {
+        self.tiles_by_key.get(key).map(|entry| entry.tile)
+    }
+
+    pub fn mark_updated_in_place(&mut self, key: &AtlasKey) {
+        if !self.updated_in_place.contains(key) {
+            self.updated_in_place.insert(key.clone());
+        }
+    }
+
+    pub fn is_updated_in_place(&self, key: &AtlasKey) -> bool {
+        self.updated_in_place.contains(key)
+    }
+
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.updated_in_place.clear();
         reset_backend(&mut self.backend);
         self.glyphs_invalidated.mark();
     }
@@ -2281,6 +2353,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(entry) = self.tiles_by_key.remove(key) {
+            self.updated_in_place.remove(key);
             self.backend.remove(entry.tile);
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
@@ -2290,10 +2363,12 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let backend = &mut self.backend;
+        let updated_in_place = &mut self.updated_in_place;
         let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, entry| {
             if predicate(key) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                updated_in_place.remove(key);
                 backend.remove(entry.tile);
                 false
             } else {
@@ -2410,6 +2485,25 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
+    }
+
+    fn update_tile(
+        &self,
+        key: &AtlasKey,
+        _region: Bounds<DevicePixels>,
+        _bytes: &[u8],
+        _bytes_per_row: usize,
+    ) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.tile(key).is_none() {
+            return false;
+        }
+        state.mark_updated_in_place(key);
+        true
+    }
+
+    fn is_updated_in_place(&self, key: &AtlasKey) -> bool {
+        self.state.borrow().is_updated_in_place(key)
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]

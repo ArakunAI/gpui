@@ -55,6 +55,7 @@ mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
+mod layout_audit;
 mod path;
 mod platform;
 mod platform_scheduler;

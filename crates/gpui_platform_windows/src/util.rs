@@ -129,6 +129,33 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
     )
 }
 
+/// Keeps Windows 11 from rounding a window's corners and drawing a border
+/// around it, for windows that draw their own shape.
+pub(crate) fn drop_dwm_frame(hwnd: HWND, windows_build_number: u32) {
+    // Both attributes exist only on Windows 11 (build 22000) or later.
+    if windows_build_number < 22000 {
+        return;
+    }
+    let corners = DWMWCP_DONOTROUND;
+    let border = DWMWA_COLOR_NONE;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corners as *const _ as _,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+        .log_err();
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const _ as _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .log_err();
+    }
+}
+
 /// This function is used to configure the dark mode for the window built-in title bar.
 pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) {
     let dark_mode_enabled: BOOL = match appearance {

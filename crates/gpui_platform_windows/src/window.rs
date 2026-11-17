@@ -221,6 +221,9 @@ pub(crate) struct WindowsWindowInner {
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
     hide_title_bar: bool,
+    /// A popup never takes the focus, not even when clicked: the window the
+    /// user types in keeps it.
+    no_activate: bool,
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
@@ -580,6 +583,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
+            no_activate: context.no_activate,
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
@@ -819,6 +823,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    no_activate: bool,
     display: WindowsDisplay,
     is_movable: bool,
     is_resizable: bool,
@@ -912,8 +917,14 @@ impl WindowResources {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+        // A popup draws its whole shape itself: `WS_POPUP` has no frame, where
+        // an overlapped window keeps a border and a shadow around it.
+        let is_popup = params.kind == WindowKind::PopUp;
+        let (mut dwexstyle, dwstyle) = if is_popup {
+            (
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_POPUP,
+            )
         } else {
             let mut dwstyle = WS_SYSMENU;
 
@@ -934,10 +945,9 @@ impl WindowResources {
                 WS_EX_APPWINDOW
             };
 
-            (dwexstyle, dwstyle)
+            (dwexstyle | WS_EX_WINDOWEDGE, dwstyle | WS_CAPTION)
         };
-        let dwstyle = dwstyle | WS_CAPTION | WS_CLIPSIBLINGS;
-        dwexstyle |= WS_EX_WINDOWEDGE;
+        let dwstyle = dwstyle | WS_CLIPSIBLINGS;
         if graphics.uses_direct_composition() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
@@ -993,6 +1003,7 @@ impl WindowResources {
             inner: None,
             handle,
             hide_title_bar,
+            no_activate: is_popup,
             display: if fullscreen { target } else { display },
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,
@@ -1031,9 +1042,8 @@ impl WindowResources {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
-        let is_popup = params.kind == WindowKind::PopUp;
         if is_popup {
-            hide_dwm_border(hwnd, windows_build_number);
+            drop_dwm_frame(hwnd, windows_build_number);
         }
         this.place_requested_frame(
             requested_frame,
@@ -1202,6 +1212,12 @@ impl PlatformWindow for WindowsWindow {
         let this = self.inner.clone();
         let size = size.to_device_pixels(self.scale_factor());
         let (left, top, right, bottom) = self.state.border_offset.sides();
+        // Resizing a popup must not activate it or change its stacking.
+        let flags = if self.no_activate {
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER
+        } else {
+            SWP_NOMOVE
+        };
 
         self.inner
             .resources
@@ -1219,7 +1235,7 @@ impl PlatformWindow for WindowsWindow {
                         0,
                         size.width.0 + left + right,
                         size.height.0 + top + bottom,
-                        SWP_NOMOVE,
+                        flags,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -2205,11 +2221,16 @@ impl WindowBorderOffset {
 
     fn invisible_borders(&self, thickness: i32) -> Edges<DevicePixels> {
         let (left, _, right, bottom) = self.sides();
+        // A popup has no frame, so no side has a border for DWM to draw part
+        // of. `thickness` is still above zero for it wherever DWM can't be
+        // asked (Windows 10), and its frame must not come out smaller than
+        // the window.
+        let invisible = |side: i32| DevicePixels((side - thickness).max(0));
         Edges {
             top: DevicePixels(0),
-            right: DevicePixels(right - thickness),
-            bottom: DevicePixels(bottom - thickness),
-            left: DevicePixels(left - thickness),
+            right: invisible(right),
+            bottom: invisible(bottom),
+            left: invisible(left),
         }
     }
 
@@ -2467,20 +2488,30 @@ fn visible_frame_rect(hwnd: HWND) -> Result<RECT> {
     Ok(frame)
 }
 
-/// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
-fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
-    // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
+/// Keeps Windows 11 from rounding a window's corners and drawing a border
+/// around it, for windows that draw their own shape.
+fn drop_dwm_frame(hwnd: HWND, windows_build_number: u32) {
+    // Both attributes exist only on Windows 11 (build 22000) or later.
     if windows_build_number < 22000 {
         return;
     }
-
-    let color = DWMWA_COLOR_NONE;
+    let corners = DWMWCP_DONOTROUND;
+    let border = DWMWA_COLOR_NONE;
+    // SAFETY: each pointer is to a local that outlives the call, and the size
+    // passed is that local's size.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corners).cast(),
+            std::mem::size_of_val(&corners) as u32,
+        )
+        .log_err();
+        DwmSetWindowAttribute(
+            hwnd,
             DWMWA_BORDER_COLOR,
-            &color as *const _ as *const _,
-            std::mem::size_of_val(&color) as u32,
+            (&raw const border).cast(),
+            std::mem::size_of_val(&border) as u32,
         )
         .log_err();
     }
@@ -3299,6 +3330,69 @@ mod tests {
                 anyhow::ensure!(!unsafe { IsWindowEnabled(hwnd) }.as_bool());
                 anyhow::ensure!(platform.window_stack() == Some(vec![popup, dialog, owner.handle]));
                 anyhow::ensure!(target(Some(owner.clone())) == Some(dialog));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_popup_has_no_frame_and_a_click_does_not_activate_it() -> anyhow::Result<()> {
+        use super::{
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowRect, HTCLIENT, LPARAM, MA_NOACTIVATE,
+            RECT, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+            WPARAM, WS_CAPTION, WS_EX_NOACTIVATE, WS_POPUP, WS_THICKFRAME, get_window_long,
+        };
+        use gpui::{WindowBounds, WindowKind};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let popup = open_on_private_desktop(cx, WindowKind::PopUp).await?;
+                let style = WINDOW_STYLE(get_window_long(popup, GWL_STYLE) as _);
+                let ex_style = WINDOW_EX_STYLE(get_window_long(popup, GWL_EXSTYLE) as _);
+                anyhow::ensure!(style.contains(WS_POPUP), "a popup is not WS_POPUP");
+                anyhow::ensure!(
+                    (style & (WS_CAPTION | WS_THICKFRAME)).0 == 0,
+                    "a popup has a frame style: {style:?}"
+                );
+                anyhow::ensure!(ex_style.contains(WS_EX_NOACTIVATE));
+
+                let (mut window, mut client) = (RECT::default(), RECT::default());
+                // SAFETY: The popup is alive and both rects are writable.
+                unsafe {
+                    GetWindowRect(popup, &mut window)?;
+                    GetClientRect(popup, &mut client)?;
+                }
+                anyhow::ensure!(
+                    (client.right, client.bottom)
+                        == (window.right - window.left, window.bottom - window.top),
+                    "a popup's client area {client:?} does not fill its window {window:?}"
+                );
+                let inner = platform
+                    .window_for_test(popup)
+                    .context("the popup is not registered")?;
+                anyhow::ensure!(
+                    inner.state.frame.get() == super::rect_bounds(window),
+                    "a popup's frame {:?} is not its window {window:?}",
+                    inner.state.frame.get()
+                );
+
+                let click = LPARAM(HTCLIENT as isize | ((WM_LBUTTONDOWN as isize) << 16));
+                // SAFETY: The message goes to the test's own live HWND on its thread.
+                let answer = unsafe {
+                    SendMessageW(
+                        popup,
+                        WM_MOUSEACTIVATE,
+                        Some(WPARAM(popup.0 as usize)),
+                        Some(click),
+                    )
+                };
+                anyhow::ensure!(answer.0 == MA_NOACTIVATE as isize);
                 Ok(())
             },
         )?
@@ -4943,6 +5037,19 @@ mod tests {
             assert_eq!(rect.left, requested.left().0 - invisible);
             assert_eq!(rect.right, requested.right().0 + invisible);
             assert_eq!(rect.bottom, requested.bottom().0 + invisible);
+            assert_eq!(border.frame_for_window_rect(rect, thickness), requested);
+        }
+    }
+
+    #[test]
+    fn a_window_without_a_frame_is_placed_exactly_on_its_frame() {
+        let frame = Bounds::new(point(px(100.), px(100.)), size(px(400.), px(300.)));
+        // Whatever border thickness DWM reports for it.
+        for (scale, thickness) in [(1., 0), (1., 1), (1.5, 2)] {
+            let requested = frame.to_device_pixels(scale);
+            let border = border(0, 0, 0, 0);
+            let rect = border.window_rect_for_frame(requested, thickness);
+            assert_eq!(super::rect_bounds(rect), requested);
             assert_eq!(border.frame_for_window_rect(rect, thickness), requested);
         }
     }

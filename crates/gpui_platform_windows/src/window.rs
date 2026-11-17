@@ -193,6 +193,18 @@ struct WindowsWindowState {
     resizing_cursor: Cell<bool>,
     caption_button_press: Cell<CaptionButtonPress>,
     pending_caption_cancel: Cell<Option<Task<()>>>,
+    /// The region that takes the pointer, as `set_input_region` got it; `None`
+    /// while the whole window does. `input_region` is made from it again when
+    /// the window's scale changes.
+    input_region_bounds: RefCell<Option<Vec<Bounds<Pixels>>>>,
+    /// `input_region_bounds` in the client area's device pixels.
+    input_region: RefCell<Option<Vec<RECT>>>,
+    /// Whether `INPUT_REGION_TIMER_ID` runs. Not the same as having a region:
+    /// `SetTimer` can fail, and the next `set_input_region` tries again.
+    input_region_timer: Cell<bool>,
+    /// Whether the window has `WS_EX_TRANSPARENT` now, so clicks pass through
+    /// it (see `update_click_through`).
+    click_through: Cell<bool>,
 
     display: Cell<WindowsDisplay>,
     /// An explicit placement or a restore is already sized for the destination.
@@ -286,6 +298,10 @@ impl WindowsWindowState {
             resizing_cursor: Cell::new(false),
             caption_button_press: Cell::new(caption_button_press),
             pending_caption_cancel: Cell::new(None),
+            input_region_bounds: RefCell::new(None),
+            input_region: RefCell::new(None),
+            input_region_timer: Cell::new(false),
+            click_through: Cell::new(false),
             display: Cell::new(display),
             pending_dpi_change_frame: Cell::new(None),
             pending_show: Cell::new(None),
@@ -800,6 +816,61 @@ impl WindowsWindowInner {
 
     fn system_settings(&self) -> &WindowsSystemSettings {
         &self.system_settings
+    }
+
+    /// Makes the input region's rects again at the window's scale, which just
+    /// changed: they are in device pixels, and the caller only sets the region
+    /// again when its own bounds change.
+    fn rescale_input_region(&self) {
+        let scale = self.state.scale_factor.get();
+        let Some(rects) = self
+            .state
+            .input_region_bounds
+            .borrow()
+            .as_deref()
+            .map(|bounds| input_rects(bounds, scale))
+        else {
+            return;
+        };
+        self.state.input_region.replace(Some(rects));
+        self.update_click_through();
+    }
+
+    /// With an input region, the window lets clicks through while the cursor
+    /// is outside it, and takes them again once the cursor is back. Runs when
+    /// the region changes and on each tick of `INPUT_REGION_TIMER_ID`.
+    fn update_click_through(&self) {
+        let through = match self.state.input_region.borrow().as_deref() {
+            None => false,
+            Some(rects) => {
+                let mut cursor = POINT::default();
+                // SAFETY: `cursor` outlives both calls, and `self.hwnd` is this live window.
+                let in_client = unsafe {
+                    GetCursorPos(&mut cursor).is_ok()
+                        && ScreenToClient(self.hwnd, &mut cursor).as_bool()
+                };
+                let inside = in_client
+                    && rects.iter().any(|rect| {
+                        (rect.left..rect.right).contains(&cursor.x)
+                            && (rect.top..rect.bottom).contains(&cursor.y)
+                    });
+                // A press that began inside keeps the pointer until it's released.
+                // SAFETY: GetCapture queries this UI thread's capture.
+                !inside && unsafe { GetCapture() } != self.hwnd
+            }
+        };
+        if self.state.click_through.replace(through) == through {
+            return;
+        }
+        let ex_style = get_window_long(self.hwnd, GWL_EXSTYLE);
+        let transparent = WS_EX_TRANSPARENT.0 as isize;
+        let ex_style = if through {
+            ex_style | transparent
+        } else {
+            ex_style & !transparent
+        };
+        // SAFETY: `self.hwnd` is this live window; only its extended style changes.
+        unsafe { set_window_long(self.hwnd, GWL_EXSTYLE, ex_style) };
     }
 }
 
@@ -1404,6 +1475,70 @@ impl PlatformWindow for WindowsWindow {
         unsafe { SetWindowTextW(self.inner.hwnd, &HSTRING::from(title)) }
             .inspect_err(|e| log::error!("Set title failed: {e}"))
             .ok();
+    }
+
+    /// Clicks outside `region` go to the windows below, as a Wayland input
+    /// region does. `SetWindowRgn` can't do it: it clips what the window draws
+    /// too. `HTTRANSPARENT` can't either: it passes the pointer only to windows
+    /// of this thread. So the window becomes a layered one, and a timer makes it
+    /// transparent to the pointer while the cursor is outside `region`.
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let scale = self.state.scale_factor.get();
+        let rects = region.map(|bounds| input_rects(bounds, scale));
+        let watch = rects.is_some();
+        // An overlay may set its region on every frame: only a change reaches
+        // Windows. A timer that did not start is the exception: it is tried again.
+        let unchanged = *self.state.input_region.borrow() == rects;
+        if unchanged && (!watch || self.state.input_region_timer.get()) {
+            return;
+        }
+        let hwnd = self.inner.hwnd;
+        self.state
+            .input_region_bounds
+            .replace(region.map(<[_]>::to_vec));
+        self.state.input_region.replace(rects);
+        if watch {
+            let ex_style = get_window_long(hwnd, GWL_EXSTYLE);
+            if ex_style & WS_EX_LAYERED.0 as isize == 0 {
+                // SAFETY: `hwnd` is this live window; only its extended style
+                // and its opacity change.
+                unsafe {
+                    set_window_long(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as isize);
+                    // A layered window shows nothing until it has an opacity.
+                    SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).log_err();
+                }
+            }
+            // A transparent window gets no mouse messages, so only polling
+            // the cursor tells it the pointer came back over the region.
+            // `INPUT_REGION_POLL_MS` says why the pace is fixed. It starts
+            // once: the region is set again on every frame of an animation,
+            // and restarting the timer each time would keep it from firing.
+            if !self.state.input_region_timer.get() {
+                // SAFETY: `hwnd` is this live window, which gets the timer's messages.
+                let timer = unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        events::INPUT_REGION_TIMER_ID,
+                        events::INPUT_REGION_POLL_MS,
+                        None,
+                    )
+                };
+                if timer == 0 {
+                    log::error!(
+                        "unable to create timer: {}",
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    self.state.input_region_timer.set(true);
+                }
+            }
+        } else {
+            // SAFETY: `hwnd` is this live window. The call fails when no region
+            // was set before, which is fine.
+            unsafe { KillTimer(Some(hwnd), events::INPUT_REGION_TIMER_ID) }.ok();
+            self.state.input_region_timer.set(false);
+        }
+        self.inner.update_click_through();
     }
 
     fn set_background_appearance(&self, next: WindowBackgroundAppearance) {
@@ -2358,6 +2493,20 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
             .context("unable to register drag-drop event")?;
     }
     Ok(())
+}
+
+/// An input region in the client area's device pixels at `scale`. Each rect
+/// grows to whole pixels, so a fractional scale never leaves an edge out.
+fn input_rects(bounds: &[Bounds<Pixels>], scale: f32) -> Vec<RECT> {
+    bounds
+        .iter()
+        .map(|bounds| RECT {
+            left: (bounds.left().as_f32() * scale).floor() as i32,
+            top: (bounds.top().as_f32() * scale).floor() as i32,
+            right: (bounds.right().as_f32() * scale).ceil() as i32,
+            bottom: (bounds.bottom().as_f32() * scale).ceil() as i32,
+        })
+        .collect()
 }
 
 fn screen_rect(bounds: Bounds<DevicePixels>) -> RECT {
@@ -3396,6 +3545,33 @@ mod tests {
                 Ok(())
             },
         )?
+    }
+
+    #[test]
+    fn an_input_region_lets_clicks_through_outside_it() -> anyhow::Result<()> {
+        use super::{
+            GWL_EXSTYLE, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, get_window_long,
+        };
+        use gpui::WindowBounds;
+
+        inspect_window(WindowBounds::Windowed, None, async |cx, hwnd, _| {
+            let ex_style = || WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
+            anyhow::ensure!((ex_style() & (WS_EX_LAYERED | WS_EX_TRANSPARENT)).0 == 0);
+
+            // No point is inside an empty region, wherever the cursor is.
+            cx.update(|window, _| window.set_input_region(Some(&[])))?;
+            anyhow::ensure!(
+                ex_style().contains(WS_EX_LAYERED | WS_EX_TRANSPARENT),
+                "a window with an empty input region still takes the pointer"
+            );
+
+            cx.update(|window, _| window.set_input_region(None))?;
+            anyhow::ensure!(
+                !ex_style().contains(WS_EX_TRANSPARENT),
+                "a window without an input region lets the pointer through"
+            );
+            Ok(())
+        })?
     }
 
     #[test]
@@ -5039,6 +5215,20 @@ mod tests {
             assert_eq!(rect.bottom, requested.bottom().0 + invisible);
             assert_eq!(border.frame_for_window_rect(rect, thickness), requested);
         }
+    }
+
+    #[test]
+    fn input_rects_follow_the_scale() {
+        let region = [Bounds::new(point(px(256.), px(0.)), size(px(48.), px(33.)))];
+        let at = |scale| {
+            let rect = super::input_rects(&region, scale)[0];
+            (rect.left, rect.top, rect.right, rect.bottom)
+        };
+        assert_eq!(at(1.), (256, 0, 304, 33));
+        // The same region after the window moves to a 150% display.
+        assert_eq!(at(1.5), (384, 0, 456, 50));
+        // A fractional scale rounds outward.
+        assert_eq!(at(1.25), (320, 0, 380, 42));
     }
 
     #[test]

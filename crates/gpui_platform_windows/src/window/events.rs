@@ -35,6 +35,27 @@ use crate::window::{
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+/// Checks where the cursor is while a window has an input region.
+pub(super) const INPUT_REGION_TIMER_ID: usize = 2;
+/// How often that check runs: about two frames. It is no hard bound: a click
+/// that lands on the region before the next check still goes to the window
+/// below, so the pace has to stay shorter than a hand takes to get the pointer
+/// there and press.
+///
+/// It runs at this pace the whole time the window has a region, even with the
+/// cursor far away or still. On Windows 11 that measured about 0.5% of one
+/// core, next to about 2.8% the island already spends at rest. Two ways to
+/// spend less were tried and left out, since both let a click through:
+/// - Checking less often while the cursor is far from the region. After a
+///   still cursor starts to move, the next check can come late, and a quick
+///   move and click went to the window below.
+/// - Waking on raw mouse input instead of a timer. It only comes from a
+///   physical mouse: a cursor moved by a pen, a touch screen, a remote session
+///   or `SetCursorPos` would leave the window transparent over its region.
+///
+/// Anything that lowers this cost has to keep the delay after the cursor
+/// enters the region at about this period, for every way the cursor moves.
+pub(super) const INPUT_REGION_POLL_MS: u32 = 30;
 
 pub(super) fn wheel_scroll_delta(
     shift: bool,
@@ -276,6 +297,9 @@ impl WindowsWindowInner {
                 platform.drain_during_resize();
             }
             self.handle_paint_msg(handle)
+        } else if wparam.0 == INPUT_REGION_TIMER_ID {
+            self.update_click_through();
+            Some(0)
         } else {
             None
         }
@@ -995,6 +1019,7 @@ impl WindowsWindowInner {
         let is_maximized = self.state.is_maximized();
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         self.state.scale_factor.set(new_scale_factor);
+        self.rescale_input_region();
         self.state
             .border_offset
             .update(handle, new_dpi as u32, self.hide_title_bar)

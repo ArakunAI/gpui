@@ -5,7 +5,12 @@ use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(
+    test,
+    feature = "bench-support",
+    feature = "test-support",
+    feature = "window-capture"
+))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -29,7 +34,12 @@ use objc2_metal::{
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(
+    test,
+    feature = "bench-support",
+    feature = "test-support",
+    feature = "window-capture"
+))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
@@ -584,11 +594,26 @@ impl MetalRenderer {
         self.render_offscreen(scene, viewport_size)
     }
 
+    /// The size of the window's drawables in device pixels.
+    #[cfg(feature = "window-capture")]
+    pub fn drawable_device_size(&self) -> Size<DevicePixels> {
+        let (width, height) = self.layer.as_ref().map_or((0.0, 0.0), |layer| {
+            let drawable_size = layer.drawableSize();
+            (drawable_size.width, drawable_size.height)
+        });
+        size((width.ceil() as i32).into(), (height.ceil() as i32).into())
+    }
+
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
     ///
     /// This is the primary method for headless rendering. It creates an offscreen
     /// texture, renders the scene to it, and returns the pixel data as an RGBA image.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(
+        test,
+        feature = "bench-support",
+        feature = "test-support",
+        feature = "window-capture"
+    ))]
     pub fn render_scene_to_image(
         &mut self,
         scene: &Scene,
@@ -605,7 +630,12 @@ impl MetalRenderer {
 
     /// Renders a scene into a new offscreen texture of `size` and reads it
     /// back, without presenting anything.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(
+        test,
+        feature = "bench-support",
+        feature = "test-support",
+        feature = "window-capture"
+    ))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
@@ -1325,7 +1355,12 @@ fn new_command_encoder_for_texture(
     Ok(command_encoder)
 }
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(
+    test,
+    feature = "bench-support",
+    feature = "test-support",
+    feature = "window-capture"
+))]
 fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
     let width = texture.width() as u32;
     let height = texture.height() as u32;

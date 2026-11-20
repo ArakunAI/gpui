@@ -30,6 +30,7 @@ font-kit = ["gpui_platform_macos/font-kit"]
 # `current_headless_renderer`: the platform's renderer, drawing into an offscreen texture.
 headless-renderer = ["gpui/headless-renderer", "gpui_platform_macos/headless-renderer", "gpui_platform_windows/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
 inspector = ["gpui/inspector"]
+window-capture = ["gpui/window-capture", "gpui_platform_macos/window-capture"]
 # The platform's real text system, in headless apps without `wayland` or `x11` and, built
 # without a `Platform`, from `current_text_system`.
 text-system = ["font-kit", "gpui_platform_linux/text-system", "gpui_renderer_wgpu"]

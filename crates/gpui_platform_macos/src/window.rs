@@ -2721,7 +2721,7 @@ impl PlatformWindow for MacWindow {
         NSBeep()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "window-capture"))]
     fn render_to_image(&self, scene: &gpui::Scene) -> Result<gpui::BgraImage> {
         let mut this = self.0.lock();
         this.renderer.render_to_image(scene)

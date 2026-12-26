@@ -2840,7 +2840,7 @@ impl Window {
 
     /// Sets the window's input region, the area that receives pointer
     /// and touch input. Events outside it pass through to whatever is below the window.
-    /// Supported on Wayland and X11 with the SHAPE input extension.
+    /// Supported on Wayland, on X11 with the SHAPE input extension, and on Windows.
     ///
     /// - `Some(rects)` restricts input to the union of `rects`, in window coordinates.
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
@@ -3210,7 +3210,7 @@ impl Window {
     /// Renders the current frame's scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "window-capture"))]
     pub fn render_to_image(&self) -> anyhow::Result<crate::BgraImage> {
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
@@ -3909,6 +3909,8 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        // The previous frame's boxes, written before this one starts painting.
+        crate::layout_audit::flush();
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -5761,6 +5763,12 @@ impl Window {
         }
 
         Ok(())
+    }
+
+    /// The atlas this window's sprites live in, to update a cached image in place
+    /// ([`PlatformAtlas::update_tile`]) from outside a paint.
+    pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
+        self.sprite_atlas.clone()
     }
 
     /// Paint an image into the scene for the next frame at the current z-index.

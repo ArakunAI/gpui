@@ -597,7 +597,7 @@ impl MetalRenderer {
     ///
     /// Note: This requires a layer-backed renderer. For headless rendering,
     /// use `render_scene_to_image()` instead.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "window-capture"))]
     pub fn render_to_image(&mut self, scene: &Scene) -> Result<BgraImage> {
         let layer = self
             .layer

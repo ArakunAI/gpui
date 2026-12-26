@@ -30,6 +30,7 @@ test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_metal/t
 headless-renderer = ["gpui/headless-renderer", "gpui_renderer_metal/headless-renderer"]
 runtime_shaders = ["gpui_renderer_metal/runtime_shaders"]
 font-kit = ["gpui_platform_apple/font-kit"]
+window-capture = ["gpui/window-capture", "gpui_renderer_metal/window-capture"]
 
 [dependencies]
 gpui.workspace = true

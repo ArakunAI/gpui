@@ -193,6 +193,18 @@ struct WindowsWindowState {
     resizing_cursor: Cell<bool>,
     caption_button_press: Cell<CaptionButtonPress>,
     pending_caption_cancel: Cell<Option<Task<()>>>,
+    /// The region that takes the pointer, as `set_input_region` got it; `None`
+    /// while the whole window does. `input_region` is made from it again when
+    /// the window's scale changes.
+    input_region_bounds: RefCell<Option<Vec<Bounds<Pixels>>>>,
+    /// `input_region_bounds` in the client area's device pixels.
+    input_region: RefCell<Option<Vec<RECT>>>,
+    /// Whether `INPUT_REGION_TIMER_ID` runs. Not the same as having a region:
+    /// `SetTimer` can fail, and the next `set_input_region` tries again.
+    input_region_timer: Cell<bool>,
+    /// Whether the window has `WS_EX_TRANSPARENT` now, so clicks pass through
+    /// it (see `update_click_through`).
+    click_through: Cell<bool>,
 
     display: Cell<WindowsDisplay>,
     /// An explicit placement or a restore is already sized for the destination.
@@ -221,6 +233,9 @@ pub(crate) struct WindowsWindowInner {
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
     hide_title_bar: bool,
+    /// A popup never takes the focus, not even when clicked: the window the
+    /// user types in keeps it.
+    no_activate: bool,
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
@@ -283,6 +298,10 @@ impl WindowsWindowState {
             resizing_cursor: Cell::new(false),
             caption_button_press: Cell::new(caption_button_press),
             pending_caption_cancel: Cell::new(None),
+            input_region_bounds: RefCell::new(None),
+            input_region: RefCell::new(None),
+            input_region_timer: Cell::new(false),
+            click_through: Cell::new(false),
             display: Cell::new(display),
             pending_dpi_change_frame: Cell::new(None),
             pending_show: Cell::new(None),
@@ -580,6 +599,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
+            no_activate: context.no_activate,
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
@@ -797,6 +817,61 @@ impl WindowsWindowInner {
     fn system_settings(&self) -> &WindowsSystemSettings {
         &self.system_settings
     }
+
+    /// Makes the input region's rects again at the window's scale, which just
+    /// changed: they are in device pixels, and the caller only sets the region
+    /// again when its own bounds change.
+    fn rescale_input_region(&self) {
+        let scale = self.state.scale_factor.get();
+        let Some(rects) = self
+            .state
+            .input_region_bounds
+            .borrow()
+            .as_deref()
+            .map(|bounds| input_rects(bounds, scale))
+        else {
+            return;
+        };
+        self.state.input_region.replace(Some(rects));
+        self.update_click_through();
+    }
+
+    /// With an input region, the window lets clicks through while the cursor
+    /// is outside it, and takes them again once the cursor is back. Runs when
+    /// the region changes and on each tick of `INPUT_REGION_TIMER_ID`.
+    fn update_click_through(&self) {
+        let through = match self.state.input_region.borrow().as_deref() {
+            None => false,
+            Some(rects) => {
+                let mut cursor = POINT::default();
+                // SAFETY: `cursor` outlives both calls, and `self.hwnd` is this live window.
+                let in_client = unsafe {
+                    GetCursorPos(&mut cursor).is_ok()
+                        && ScreenToClient(self.hwnd, &mut cursor).as_bool()
+                };
+                let inside = in_client
+                    && rects.iter().any(|rect| {
+                        (rect.left..rect.right).contains(&cursor.x)
+                            && (rect.top..rect.bottom).contains(&cursor.y)
+                    });
+                // A press that began inside keeps the pointer until it's released.
+                // SAFETY: GetCapture queries this UI thread's capture.
+                !inside && unsafe { GetCapture() } != self.hwnd
+            }
+        };
+        if self.state.click_through.replace(through) == through {
+            return;
+        }
+        let ex_style = get_window_long(self.hwnd, GWL_EXSTYLE);
+        let transparent = WS_EX_TRANSPARENT.0 as isize;
+        let ex_style = if through {
+            ex_style | transparent
+        } else {
+            ex_style & !transparent
+        };
+        // SAFETY: `self.hwnd` is this live window; only its extended style changes.
+        unsafe { set_window_long(self.hwnd, GWL_EXSTYLE, ex_style) };
+    }
 }
 
 #[derive(Default)]
@@ -819,6 +894,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    no_activate: bool,
     display: WindowsDisplay,
     is_movable: bool,
     is_resizable: bool,
@@ -912,8 +988,14 @@ impl WindowResources {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+        // A popup draws its whole shape itself: `WS_POPUP` has no frame, where
+        // an overlapped window keeps a border and a shadow around it.
+        let is_popup = params.kind == WindowKind::PopUp;
+        let (mut dwexstyle, dwstyle) = if is_popup {
+            (
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_POPUP,
+            )
         } else {
             let mut dwstyle = WS_SYSMENU;
 
@@ -934,10 +1016,9 @@ impl WindowResources {
                 WS_EX_APPWINDOW
             };
 
-            (dwexstyle, dwstyle)
+            (dwexstyle | WS_EX_WINDOWEDGE, dwstyle | WS_CAPTION)
         };
-        let dwstyle = dwstyle | WS_CAPTION | WS_CLIPSIBLINGS;
-        dwexstyle |= WS_EX_WINDOWEDGE;
+        let dwstyle = dwstyle | WS_CLIPSIBLINGS;
         if graphics.uses_direct_composition() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
@@ -993,6 +1074,7 @@ impl WindowResources {
             inner: None,
             handle,
             hide_title_bar,
+            no_activate: is_popup,
             display: if fullscreen { target } else { display },
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,
@@ -1031,9 +1113,8 @@ impl WindowResources {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
-        let is_popup = params.kind == WindowKind::PopUp;
         if is_popup {
-            hide_dwm_border(hwnd, windows_build_number);
+            drop_dwm_frame(hwnd, windows_build_number);
         }
         this.place_requested_frame(
             requested_frame,
@@ -1202,6 +1283,12 @@ impl PlatformWindow for WindowsWindow {
         let this = self.inner.clone();
         let size = size.to_device_pixels(self.scale_factor());
         let (left, top, right, bottom) = self.state.border_offset.sides();
+        // Resizing a popup must not activate it or change its stacking.
+        let flags = if self.no_activate {
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER
+        } else {
+            SWP_NOMOVE
+        };
 
         self.inner
             .resources
@@ -1219,7 +1306,7 @@ impl PlatformWindow for WindowsWindow {
                         0,
                         size.width.0 + left + right,
                         size.height.0 + top + bottom,
-                        SWP_NOMOVE,
+                        flags,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -1388,6 +1475,70 @@ impl PlatformWindow for WindowsWindow {
         unsafe { SetWindowTextW(self.inner.hwnd, &HSTRING::from(title)) }
             .inspect_err(|e| log::error!("Set title failed: {e}"))
             .ok();
+    }
+
+    /// Clicks outside `region` go to the windows below, as a Wayland input
+    /// region does. `SetWindowRgn` can't do it: it clips what the window draws
+    /// too. `HTTRANSPARENT` can't either: it passes the pointer only to windows
+    /// of this thread. So the window becomes a layered one, and a timer makes it
+    /// transparent to the pointer while the cursor is outside `region`.
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let scale = self.state.scale_factor.get();
+        let rects = region.map(|bounds| input_rects(bounds, scale));
+        let watch = rects.is_some();
+        // An overlay may set its region on every frame: only a change reaches
+        // Windows. A timer that did not start is the exception: it is tried again.
+        let unchanged = *self.state.input_region.borrow() == rects;
+        if unchanged && (!watch || self.state.input_region_timer.get()) {
+            return;
+        }
+        let hwnd = self.inner.hwnd;
+        self.state
+            .input_region_bounds
+            .replace(region.map(<[_]>::to_vec));
+        self.state.input_region.replace(rects);
+        if watch {
+            let ex_style = get_window_long(hwnd, GWL_EXSTYLE);
+            if ex_style & WS_EX_LAYERED.0 as isize == 0 {
+                // SAFETY: `hwnd` is this live window; only its extended style
+                // and its opacity change.
+                unsafe {
+                    set_window_long(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as isize);
+                    // A layered window shows nothing until it has an opacity.
+                    SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).log_err();
+                }
+            }
+            // A transparent window gets no mouse messages, so only polling
+            // the cursor tells it the pointer came back over the region.
+            // `INPUT_REGION_POLL_MS` says why the pace is fixed. It starts
+            // once: the region is set again on every frame of an animation,
+            // and restarting the timer each time would keep it from firing.
+            if !self.state.input_region_timer.get() {
+                // SAFETY: `hwnd` is this live window, which gets the timer's messages.
+                let timer = unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        events::INPUT_REGION_TIMER_ID,
+                        events::INPUT_REGION_POLL_MS,
+                        None,
+                    )
+                };
+                if timer == 0 {
+                    log::error!(
+                        "unable to create timer: {}",
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    self.state.input_region_timer.set(true);
+                }
+            }
+        } else {
+            // SAFETY: `hwnd` is this live window. The call fails when no region
+            // was set before, which is fine.
+            unsafe { KillTimer(Some(hwnd), events::INPUT_REGION_TIMER_ID) }.ok();
+            self.state.input_region_timer.set(false);
+        }
+        self.inner.update_click_through();
     }
 
     fn set_background_appearance(&self, next: WindowBackgroundAppearance) {
@@ -2205,11 +2356,16 @@ impl WindowBorderOffset {
 
     fn invisible_borders(&self, thickness: i32) -> Edges<DevicePixels> {
         let (left, _, right, bottom) = self.sides();
+        // A popup has no frame, so no side has a border for DWM to draw part
+        // of. `thickness` is still above zero for it wherever DWM can't be
+        // asked (Windows 10), and its frame must not come out smaller than
+        // the window.
+        let invisible = |side: i32| DevicePixels((side - thickness).max(0));
         Edges {
             top: DevicePixels(0),
-            right: DevicePixels(right - thickness),
-            bottom: DevicePixels(bottom - thickness),
-            left: DevicePixels(left - thickness),
+            right: invisible(right),
+            bottom: invisible(bottom),
+            left: invisible(left),
         }
     }
 
@@ -2337,6 +2493,20 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
             .context("unable to register drag-drop event")?;
     }
     Ok(())
+}
+
+/// An input region in the client area's device pixels at `scale`. Each rect
+/// grows to whole pixels, so a fractional scale never leaves an edge out.
+fn input_rects(bounds: &[Bounds<Pixels>], scale: f32) -> Vec<RECT> {
+    bounds
+        .iter()
+        .map(|bounds| RECT {
+            left: (bounds.left().as_f32() * scale).floor() as i32,
+            top: (bounds.top().as_f32() * scale).floor() as i32,
+            right: (bounds.right().as_f32() * scale).ceil() as i32,
+            bottom: (bounds.bottom().as_f32() * scale).ceil() as i32,
+        })
+        .collect()
 }
 
 fn screen_rect(bounds: Bounds<DevicePixels>) -> RECT {
@@ -2467,20 +2637,30 @@ fn visible_frame_rect(hwnd: HWND) -> Result<RECT> {
     Ok(frame)
 }
 
-/// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
-fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
-    // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
+/// Keeps Windows 11 from rounding a window's corners and drawing a border
+/// around it, for windows that draw their own shape.
+fn drop_dwm_frame(hwnd: HWND, windows_build_number: u32) {
+    // Both attributes exist only on Windows 11 (build 22000) or later.
     if windows_build_number < 22000 {
         return;
     }
-
-    let color = DWMWA_COLOR_NONE;
+    let corners = DWMWCP_DONOTROUND;
+    let border = DWMWA_COLOR_NONE;
+    // SAFETY: each pointer is to a local that outlives the call, and the size
+    // passed is that local's size.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corners).cast(),
+            std::mem::size_of_val(&corners) as u32,
+        )
+        .log_err();
+        DwmSetWindowAttribute(
+            hwnd,
             DWMWA_BORDER_COLOR,
-            &color as *const _ as *const _,
-            std::mem::size_of_val(&color) as u32,
+            (&raw const border).cast(),
+            std::mem::size_of_val(&border) as u32,
         )
         .log_err();
     }
@@ -3302,6 +3482,96 @@ mod tests {
                 Ok(())
             },
         )?
+    }
+
+    #[test]
+    fn a_popup_has_no_frame_and_a_click_does_not_activate_it() -> anyhow::Result<()> {
+        use super::{
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowRect, HTCLIENT, LPARAM, MA_NOACTIVATE,
+            RECT, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+            WPARAM, WS_CAPTION, WS_EX_NOACTIVATE, WS_POPUP, WS_THICKFRAME, get_window_long,
+        };
+        use gpui::{WindowBounds, WindowKind};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let popup = open_on_private_desktop(cx, WindowKind::PopUp).await?;
+                let style = WINDOW_STYLE(get_window_long(popup, GWL_STYLE) as _);
+                let ex_style = WINDOW_EX_STYLE(get_window_long(popup, GWL_EXSTYLE) as _);
+                anyhow::ensure!(style.contains(WS_POPUP), "a popup is not WS_POPUP");
+                anyhow::ensure!(
+                    (style & (WS_CAPTION | WS_THICKFRAME)).0 == 0,
+                    "a popup has a frame style: {style:?}"
+                );
+                anyhow::ensure!(ex_style.contains(WS_EX_NOACTIVATE));
+
+                let (mut window, mut client) = (RECT::default(), RECT::default());
+                // SAFETY: The popup is alive and both rects are writable.
+                unsafe {
+                    GetWindowRect(popup, &mut window)?;
+                    GetClientRect(popup, &mut client)?;
+                }
+                anyhow::ensure!(
+                    (client.right, client.bottom)
+                        == (window.right - window.left, window.bottom - window.top),
+                    "a popup's client area {client:?} does not fill its window {window:?}"
+                );
+                let inner = platform
+                    .window_for_test(popup)
+                    .context("the popup is not registered")?;
+                anyhow::ensure!(
+                    inner.state.frame.get() == super::rect_bounds(window),
+                    "a popup's frame {:?} is not its window {window:?}",
+                    inner.state.frame.get()
+                );
+
+                let click = LPARAM(HTCLIENT as isize | ((WM_LBUTTONDOWN as isize) << 16));
+                // SAFETY: The message goes to the test's own live HWND on its thread.
+                let answer = unsafe {
+                    SendMessageW(
+                        popup,
+                        WM_MOUSEACTIVATE,
+                        Some(WPARAM(popup.0 as usize)),
+                        Some(click),
+                    )
+                };
+                anyhow::ensure!(answer.0 == MA_NOACTIVATE as isize);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn an_input_region_lets_clicks_through_outside_it() -> anyhow::Result<()> {
+        use super::{
+            GWL_EXSTYLE, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, get_window_long,
+        };
+        use gpui::WindowBounds;
+
+        inspect_window(WindowBounds::Windowed, None, async |cx, hwnd, _| {
+            let ex_style = || WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
+            anyhow::ensure!((ex_style() & (WS_EX_LAYERED | WS_EX_TRANSPARENT)).0 == 0);
+
+            // No point is inside an empty region, wherever the cursor is.
+            cx.update(|window, _| window.set_input_region(Some(&[])))?;
+            anyhow::ensure!(
+                ex_style().contains(WS_EX_LAYERED | WS_EX_TRANSPARENT),
+                "a window with an empty input region still takes the pointer"
+            );
+
+            cx.update(|window, _| window.set_input_region(None))?;
+            anyhow::ensure!(
+                !ex_style().contains(WS_EX_TRANSPARENT),
+                "a window without an input region lets the pointer through"
+            );
+            Ok(())
+        })?
     }
 
     #[test]
@@ -4943,6 +5213,33 @@ mod tests {
             assert_eq!(rect.left, requested.left().0 - invisible);
             assert_eq!(rect.right, requested.right().0 + invisible);
             assert_eq!(rect.bottom, requested.bottom().0 + invisible);
+            assert_eq!(border.frame_for_window_rect(rect, thickness), requested);
+        }
+    }
+
+    #[test]
+    fn input_rects_follow_the_scale() {
+        let region = [Bounds::new(point(px(256.), px(0.)), size(px(48.), px(33.)))];
+        let at = |scale| {
+            let rect = super::input_rects(&region, scale)[0];
+            (rect.left, rect.top, rect.right, rect.bottom)
+        };
+        assert_eq!(at(1.), (256, 0, 304, 33));
+        // The same region after the window moves to a 150% display.
+        assert_eq!(at(1.5), (384, 0, 456, 50));
+        // A fractional scale rounds outward.
+        assert_eq!(at(1.25), (320, 0, 380, 42));
+    }
+
+    #[test]
+    fn a_window_without_a_frame_is_placed_exactly_on_its_frame() {
+        let frame = Bounds::new(point(px(100.), px(100.)), size(px(400.), px(300.)));
+        // Whatever border thickness DWM reports for it.
+        for (scale, thickness) in [(1., 0), (1., 1), (1.5, 2)] {
+            let requested = frame.to_device_pixels(scale);
+            let border = border(0, 0, 0, 0);
+            let rect = border.window_rect_for_frame(requested, thickness);
+            assert_eq!(super::rect_bounds(rect), requested);
             assert_eq!(border.frame_for_window_rect(rect, thickness), requested);
         }
     }

@@ -207,6 +207,10 @@ impl WindowImageAtlasCache {
                 let group = texture_groups.entry(tile.texture_id).or_default();
                 if tile.last_used_frame == current_frame {
                     group.has_active = true;
+                } else if sprite_atlas.is_updated_in_place(&AtlasKey::from(tile.params)) {
+                    // Painting it again would show the image's original pixels, not the
+                    // ones written since. It goes when its owner drops the image.
+                    continue;
                 } else {
                     group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
                     group.tile_bytes_sum = group.tile_bytes_sum.saturating_add(tile.bytes);
@@ -609,6 +613,52 @@ mod tests {
         });
 
         cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn test_images_updated_in_place_outlive_the_inactive_budget(cx: &mut TestAppContext) {
+        let live = make_test_render_image(1, 16, 16);
+        let other = make_test_render_image(1, 16, 16);
+        let shown = make_test_render_image(1, 16, 16);
+
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
+            window.set_max_inactive_image_atlas_bytes(512);
+            AtlasTestView {
+                image: Some(live.clone()),
+                frame_index: Rc::new(Cell::new(0)),
+                cached_child: None,
+            }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, _| {
+            let key = AtlasKey::from(crate::RenderImageParams {
+                image_id: live.id,
+                frame_index: 0,
+            });
+            let region = Bounds {
+                origin: point(DevicePixels(0), DevicePixels(0)),
+                size: live.size(0),
+            };
+            assert!(
+                window
+                    .sprite_atlas()
+                    .update_tile(&key, region, &[1; 16 * 16 * 4], 16 * 4)
+            );
+        });
+
+        for image in [&other, &shown] {
+            view.update(cx, |view, cx| {
+                view.image = Some(image.clone());
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(live.id, 0)));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(other.id, 0)));
+
+        cx.update(|window, _| window.drop_image(live.clone()))
+            .expect("the image is dropped");
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(live.id, 0)));
     }
 
     #[gpui::test]

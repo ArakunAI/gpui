@@ -55,6 +55,7 @@ mod inspector;
 mod interactive;
 mod key_dispatch;
 mod keymap;
+mod layout_audit;
 mod path;
 mod platform;
 mod platform_scheduler;
@@ -247,20 +248,20 @@ pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardKind, ClipboardReadError,
     ClipboardString, CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent,
-    DisplayId, DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
-    GraphicalEnvironment, HeadlessAtlas, HeadlessWindows, InputHandler, InvalidKeystrokeError,
-    KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
-    MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers, NoopTextSystem,
-    OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode,
-    PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, SystemMenuType, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, TextInputAction, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout,
-    WindowControls, WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams,
-    WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
-    refresh_interval_from_hz,
+    DisplayId, DmaBufFrame, DmaBufPlane, DrawOutcome, DummyKeyboardMapper, FontData,
+    FrameRequestSource, GenericFontFamily, GraphicalEnvironment, HeadlessAtlas, HeadlessWindows,
+    InputHandler, InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke,
+    Keystroke, KeystrokeDisplay, MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers,
+    NoopTextSystem, OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInfo, PlatformInputHandler,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
+    PlatformWindow, PowerMode, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
+    SystemMenuType, SystemNotification, SystemNotificationAction, SystemNotificationResponse,
+    TextInputAction, TextInputConfiguration, TextInputStateChange, TextRenderingMode, ThermalState,
+    Tiling, TitlebarOptions, UTF16Selection, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowButton, WindowButtonLayout, WindowControls, WindowDecorations,
+    WindowInsets, WindowKind, WindowOptions, WindowParams, WindowVisibility, WindowingRequest,
+    get_gamma_correction_ratios, popup, refresh_interval_from_hz,
 };
 #[doc(hidden)]
 pub use platform::{
